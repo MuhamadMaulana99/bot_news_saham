@@ -1,6 +1,8 @@
 import asyncio
+import threading
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from fetchers.rss_fetcher import fetch_all_rss
 from fetchers.web_scraper import scrape_all_sources
@@ -9,6 +11,21 @@ from services.ai_service import analyze_news_sentiment
 from services.telegram_service import send_news_notification
 from database.db_handler import init_db, is_url_visited, save_news, cleanup_old_news
 from config.settings import WATCHLIST_KEYWORDS, EXCLUDE_KEYWORDS
+
+
+# Handler sederhana agar Render tahu app kamu hidup
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+def run_health_check_server():
+    server = HTTPServer(('0.0.0.0', 10000), HealthCheckHandler)
+    server.serve_forever()
+
+# Jalankan server di background thread
+threading.Thread(target=run_health_check_server, daemon=True).start()
 
 def is_important_news(title: str, summary: str = "") -> bool:
     """Memeriksa apakah berita memenuhi syarat watchlist dan bebas kata kunci eksklusi."""
