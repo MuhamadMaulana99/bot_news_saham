@@ -1,3 +1,4 @@
+import os
 import asyncio
 import threading
 from datetime import datetime
@@ -13,15 +14,16 @@ from database.db_handler import init_db, is_url_visited, save_news, cleanup_old_
 from config.settings import WATCHLIST_KEYWORDS, EXCLUDE_KEYWORDS
 
 
-# Handler sederhana agar Render tahu app kamu hidup
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bot is running!")
+        self.wfile.write(b"Bot News Feed is Live!")
 
 def run_health_check_server():
-    server = HTTPServer(('0.0.0.0', 10000), HealthCheckHandler)
+    # Render otomatis menyediakan PORT via env, fallback ke 10000 jika lokal
+    port = int(os.getenv("PORT", 10000))
+    server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
     server.serve_forever()
 
 # Jalankan server di background thread
