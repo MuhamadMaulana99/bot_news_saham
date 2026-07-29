@@ -2,5 +2,6 @@ google-genai
 feedparser
 python-telegram-bot
 python-dotenv
+psycopg2-binary
 beautifulsoup4
 httpx
