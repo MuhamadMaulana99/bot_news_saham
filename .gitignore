@@ -1,0 +1,15 @@
+# Environment variables (SANGAT PENTING)
+.env
+.env.*
+!.env.example
+
+# Database Lokal (SQLite)
+data/
+*.db
+*.sqlite3
+
+# Python cache & virtual environment
+__pycache__/
+*.pyc
+venv/
+.venv/
