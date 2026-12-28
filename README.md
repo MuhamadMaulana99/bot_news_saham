@@ -4,7 +4,7 @@ Bot monitoring berita pasar modal Indonesia yang berjalan terus-menerus: mengump
 
 ## Fitur Utama
 
-- **Multi-sumber**: CNBC Indonesia Market, Kontan Investasi, Bisnis.com Market (RSS), Kontan Market (scraping), pengumuman BEI/IDX (API + fallback Google News, 3 halaman).
+- **Multi-sumber**: CNBC Indonesia Market (RSS), Kontan Investasi & Bisnis.com Market (RSS + fallback Google News RSS saat diblokir), pengumuman BEI/IDX (API + fallback Google News, 3 halaman).
 - **Filter dua lapis**: hanya berita yang mengandung `WATCHLIST_KEYWORDS` (rights issue, BI Rate, M&A, PKPU, MSCI, dividen, dll.) dan tidak mengandung `EXCLUDE_KEYWORDS` (reksa dana, kripto, tipsdan sejenisnya). Pencocokan **kata utuh** agar `ara` tidak cocok dengan `sekarang`.
 - **Filter umur berita** maksimal 24 jam dengan parsing RFC 2822, ISO 8601, format Indonesia, dan relatif (`2 jam lalu`).
 - **Analisis AI**: sentimen (BULLISH/BEARISH/NEUTRAL), 2 poin ringkasan, sektor, ticker IDX, dan arah dampak. Gemini diprioritaskan, Groq sebagai fallback, kuota harian dibatasi.
@@ -69,6 +69,7 @@ Lihat [`.env.example`](.env.example) untuk daftar lengkap. yang paling penting:
 | `GEMINI_API_KEY`, `GROQ_API_KEY` | Penyedia AI (Gemini diprioritaskan) |
 | `DATABASE_URL` | PostgreSQL Supabase; kosong = SQLite |
 | `FETCH_INTERVAL_SECONDS` | Interval pengecekan (default 180) |
+| `RSS_PRIMARY_COOLDOWN_SECONDS` | Lama feed RSS utama yang gagal dilewati sebelum dicoba lagi (default 1800) |
 | `ARTICLE_DELAY_SECONDS` | Jeda antar artikel untuk rate limit AI (default 4) |
 | `ACCEPT_UNKNOWN_DATE` | Terima berita tanpa tanggal (default `false`) |
 | `QUIET_HOURS_START` / `QUIET_HOURS_END` | Jam jeda notifikasi WIB (`-1` = nonaktif) |

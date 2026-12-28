@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import bot
 import config.settings as settings
+from fetchers import rss_fetcher
 from database import db_handler
 from services import ai_service, daily_briefing, http_client, telegram_commands
 from services.analysis_schema import (
@@ -313,6 +314,67 @@ class HttpClientTests(unittest.TestCase):
             result = http_client.http_get("https://example.com", retries=1, delay=0.01)
         self.assertIs(result, response)
         self.assertEqual(get.call_count, 2)
+
+
+class RssFetcherTests(unittest.TestCase):
+    RSS_SAMPLE = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+    <title>Google News</title>
+    <link>https://news.google.com/</link>
+    <description>test</description>
+    <item>
+    <title>Dividen BBCA Naik - KONTAN</title>
+    <link>https://news.google.com/rss/articles/CBMiABC</link>
+    <description>Ringkasan berita</description>
+    <pubDate>Mon, 28 Dec 2026 01:00:00 GMT</pubDate>
+    </item>
+    </channel></rss>"""
+
+    def _feed(self):
+        return {
+            "source": "Kontan Investasi",
+            "url": "https://rss.kontan.co.id/news/investasi",
+            "fallback_urls": ["https://news.google.com/rss/search?q=site%3Akontan.co.id"],
+        }
+
+    def test_primary_gagal_pakai_fallback_google_news(self):
+        response = Mock(content=self.RSS_SAMPLE)
+        with patch.object(rss_fetcher, "RSS_FEEDS", [self._feed()]), \
+                patch.object(rss_fetcher, "http_get", side_effect=[RuntimeError("403"), response]) as get, \
+                patch.dict(rss_fetcher._primary_failed_until, {}, clear=True):
+            result = rss_fetcher.fetch_all_rss()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["source"], "Kontan Investasi")
+        self.assertEqual(result[0]["title"], "Dividen BBCA Naik - KONTAN")
+        self.assertEqual(result[0]["url"], "https://news.google.com/rss/articles/CBMiABC")
+        self.assertEqual(get.call_count, 2)
+
+    def test_primary_dalam_cooldown_langsung_pakai_fallback(self):
+        response = Mock(content=self.RSS_SAMPLE)
+        side_effect = [RuntimeError("403"), response, response]
+        with patch.object(rss_fetcher, "RSS_FEEDS", [self._feed()]), \
+                patch.object(rss_fetcher, "RSS_PRIMARY_COOLDOWN_SECONDS", 3600), \
+                patch.object(rss_fetcher, "http_get", side_effect=side_effect) as get, \
+                patch.dict(rss_fetcher._primary_failed_until, {}, clear=True):
+            first = rss_fetcher.fetch_all_rss()
+            second = rss_fetcher.fetch_all_rss()
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args_list[2].args[0], self._feed()["fallback_urls"][0])
+
+    def test_primary_sukses_tidak_panggil_fallback(self):
+        response = Mock(content=self.RSS_SAMPLE)
+        with patch.object(rss_fetcher, "RSS_FEEDS", [self._feed()]), \
+                patch.object(rss_fetcher, "http_get", return_value=response) as get, \
+                patch.dict(rss_fetcher._primary_failed_until, {}, clear=True):
+            result = rss_fetcher.fetch_all_rss()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.args[0], self._feed()["url"])
 
 
 class SettingsTests(unittest.TestCase):

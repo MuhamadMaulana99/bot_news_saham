@@ -68,6 +68,7 @@ DIGEST_INTERVAL_HOURS = _env_float("DIGEST_INTERVAL_HOURS", 6)
 # --- Jaringan & retry ---
 HTTP_TIMEOUT_SECONDS = _env_float("HTTP_TIMEOUT_SECONDS", 10)
 HTTP_RETRIES = _env_int("HTTP_RETRIES", 2)
+RSS_PRIMARY_COOLDOWN_SECONDS = _env_int("RSS_PRIMARY_COOLDOWN_SECONDS", 1800)
 AI_MAX_RETRIES = _env_int("AI_MAX_RETRIES", 2)
 AI_DAILY_BUDGET = _env_int("AI_DAILY_BUDGET", 200)
 AI_DAILY_TOKEN_BUDGET = _env_int("AI_DAILY_TOKEN_BUDGET", 250000)
@@ -112,6 +113,7 @@ PERFORMANCE_CHECK_HOURS = _env_float("PERFORMANCE_CHECK_HOURS", 24)
 PERFORMANCE_FILE = os.getenv("PERFORMANCE_FILE", "data/performance.json")
 
 # --- Sumber RSS ---
+# fallback_urls dipakai otomatis saat URL utama gagal/403 (mis. IP VPS diblokir).
 RSS_FEEDS = [
     {
         "source": "CNBC Indonesia Market",
@@ -120,24 +122,23 @@ RSS_FEEDS = [
     {
         "source": "Kontan Investasi",
         "url": "https://rss.kontan.co.id/news/investasi",
+        "fallback_urls": [
+            "https://news.google.com/rss/search?q=site%3Akontan.co.id&hl=id&gl=ID&ceid=ID:id",
+        ],
     },
     {
         "source": "Bisnis.com Market",
         "url": "https://market.bisnis.com/rss",
+        "fallback_urls": [
+            "https://news.google.com/rss/search?q=site%3Abisnis.com&hl=id&gl=ID&ceid=ID:id",
+        ],
     },
 ]
 
 # --- Target scraping fallback ---
-SCRAPE_TARGETS = [
-    {
-        "source": "Kontan Market",
-        "url": "https://investasi.kontan.co.id/",
-        "article_selector": "div.news-list article, ul.list-news li",
-        "link_selector": "a",
-        "title_selector": "h1, h2, h3, .title",
-        "time_selector": "time, .date, .time, [datetime], [class*='date']",
-    }
-]
+# Scraping Kontan dinonaktifkan: situs aslinya 403 dari IP VPS dan beritanya
+# sudah tercakup lewat fallback Google News RSS di atas.
+SCRAPE_TARGETS = []
 
 # --- Katalis yang di-incari (case insensitive, cocok kata utuh) ---
 WATCHLIST_KEYWORDS = [
