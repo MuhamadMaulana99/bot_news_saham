@@ -1,4 +1,4 @@
-"""Analisis sentimen AI: Gemini terlebih dahulu, fallback Groq, dengan validasi."""
+"""Analisis sentimen AI: klasifikasi murah -> analisis penuh (Gemini -> Groq)."""
 
 import html
 import logging
@@ -9,10 +9,15 @@ from google.genai import types
 from groq import Groq
 
 from config.settings import (
+    AI_CLASSIFIER_ENABLED,
+    AI_CLASSIFIER_MAX_TOKENS,
+    AI_CLASSIFIER_MODELS,
+    AI_CLASSIFIER_PROVIDER,
     AI_DAILY_BUDGET,
     AI_DAILY_TOKEN_BUDGET,
     AI_MAX_OUTPUT_TOKENS,
     AI_MAX_RETRIES,
+    AI_MIN_IMPORTANCE,
     AI_SUMMARY_MAX_CHARS,
     AI_TITLE_MAX_CHARS,
     GEMINI_API_KEY,
@@ -71,9 +76,15 @@ def _clean_prompt_text(value, limit: int) -> str:
     return text[:limit]
 
 
+def _clean_inputs(title: str, summary: str = "") -> tuple[str, str]:
+    return (
+        _clean_prompt_text(title, AI_TITLE_MAX_CHARS),
+        _clean_prompt_text(summary, AI_SUMMARY_MAX_CHARS),
+    )
+
+
 def build_prompt(title: str, summary: str = "") -> str:
-    clean_title = _clean_prompt_text(title, AI_TITLE_MAX_CHARS)
-    clean_summary = _clean_prompt_text(summary, AI_SUMMARY_MAX_CHARS)
+    clean_title, clean_summary = _clean_inputs(title, summary)
     ringkasan_line = f'\nRingkasan: "{clean_summary}"' if clean_summary else ""
     return f"""
 Kamu adalah analis pasar saham profesional Indonesia (IHSG).
@@ -87,6 +98,11 @@ Tugasmu:
 4. Sebutkan daftar kode saham (ticker BEI/IDX) yang kemungkinan NAIK atau TURUN.
    Gunakan kode 4-5 huruf kapital. Jika hanya berdampak makro, kosongkan array.
 5. Tentukan efeknya: "POTENSI_NAIK", "POTENSI_TURUN", atau "NETRAL".
+6. Tentukan importance (1-5; 5 = sangat berdampak pada harga/saham, 1 = tidak penting).
+7. Tentukan apakah berita ini katalis pasar (is_catalyst: true/false).
+8. Tentukan event_type salah satu: DIVIDEN, RIGHTS_ISSUE, BUYBACK, AKUISISI_MERGER,
+   KINERJA, RUPS, IPO, SUSPENSI, MAKRO, LAINNYA.
+9. Bila mungkin isi event_key unik untuk event ini, mis. "BBCA|DIVIDEN|2026".
 
 Balas HANYA dengan satu objek JSON valid, tanpa teks/markdown tambahan:
 {{
@@ -94,8 +110,30 @@ Balas HANYA dengan satu objek JSON valid, tanpa teks/markdown tambahan:
   "summary_points": ["poin 1", "poin 2"],
   "impacted_sector": "Nama Sektor",
   "impacted_stocks": ["BBCA", "BBRI"],
-  "impact_type": "POTENSI_NAIK"
+  "impact_type": "POTENSI_NAIK",
+  "importance": 4,
+  "is_catalyst": true,
+  "event_type": "DIVIDEN",
+  "event_key": "BBCA|DIVIDEN|2026"
 }}
+""".strip()
+
+
+def build_classifier_prompt(title: str, summary: str = "") -> str:
+    clean_title, clean_summary = _clean_inputs(title, summary)
+    ringkasan_line = f'\nRingkasan: "{clean_summary}"' if clean_summary else ""
+    return f"""
+Klasifikasikan berita pasar modal Indonesia berikut secara singkat:
+Judul: "{clean_title}"{ringkasan_line}
+
+Balas HANYA satu objek JSON valid:
+{{"is_catalyst": true, "importance": 4, "event_type": "DIVIDEN"}}
+
+is_catalyst: true bila berita berpotensi menggerakkan saham/pasar (aksi korporasi,
+kebijakan, kinerja emiten, makro penting); false bila tips, edukasi, rekap pasar biasa.
+importance: 1 (tidak penting) sampai 5 (sangat penting).
+event_type: salah satu DIVIDEN, RIGHTS_ISSUE, BUYBACK, AKUISISI_MERGER, KINERJA,
+RUPS, IPO, SUSPENSI, MAKRO, LAINNYA.
 """.strip()
 
 
@@ -134,80 +172,146 @@ def _groq_tokens(completion) -> int:
     )
 
 
-def _gemini_analysis(prompt: str) -> dict | None:
-    client = _get_client("gemini")
+def _request_gemini(client, model_name: str, prompt: str, max_tokens: int):
+    response = retry_call(
+        lambda: client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                max_output_tokens=max_tokens,
+                temperature=0,
+            ),
+        ),
+        retries=AI_MAX_RETRIES,
+        delay=1.0,
+    )
+    usage.add_tokens(_gemini_tokens(response))
+    return getattr(response, "text", "")
+
+
+def _request_groq(client, model_name: str, prompt: str, max_tokens: int):
+    completion = retry_call(
+        lambda: client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You answer strictly with one valid JSON object.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            model=model_name,
+            response_format={"type": "json_object"},
+            max_tokens=max_tokens,
+            temperature=0,
+        ),
+        retries=AI_MAX_RETRIES,
+        delay=1.0,
+    )
+    usage.add_tokens(_groq_tokens(completion))
+    return completion.choices[0].message.content
+
+
+_PROVIDERS = {
+    "gemini": (_request_gemini, "Gemini"),
+    "groq": (_request_groq, "Groq"),
+}
+
+
+def _run_provider(provider: str, prompt: str, models: list, max_tokens: int):
+    """Coba model berurutan; return (parsed_dict|None, budget_exceeded)."""
+    client = _get_client(provider)
     if not client:
-        return None
-    for model_name in GEMINI_MODELS:
+        return None, False
+    request_fn, label = _PROVIDERS[provider]
+    for model_name in models:
         if not _spend_budget():
-            return fallback_analysis("AI_DAILY_BUDGET_EXCEEDED")
+            return None, True
         try:
-            response = retry_call(
-                lambda name=model_name: client.models.generate_content(
-                    model=name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        max_output_tokens=AI_MAX_OUTPUT_TOKENS,
-                        temperature=0,
-                    ),
-                ),
-                retries=AI_MAX_RETRIES,
-                delay=1.0,
-            )
-            usage.add_tokens(_gemini_tokens(response))
-            result = extract_json_object(getattr(response, "text", ""))
+            text = request_fn(client, model_name, prompt, max_tokens)
+            result = extract_json_object(text)
             if result:
-                logger.info("Analisis AI memakai Gemini %s", model_name)
-                return result
+                logger.info("Analisis AI memakai %s %s", label, model_name)
+                return result, False
         except Exception as exc:
             message = str(exc)
-            if "429" in message or "RESOURCE_EXHAUSTED" in message:
-                logger.warning("Gemini %s kena limit: %s", model_name, message[:200])
+            if provider == "gemini" and ("429" in message or "RESOURCE_EXHAUSTED" in message):
+                logger.warning("%s %s kena limit: %s", label, model_name, message[:200])
             else:
-                logger.warning("Gemini %s error: %s", model_name, message[:200])
-    return None
+                logger.warning("%s %s error: %s", label, model_name, message[:200])
+    return None, False
+
+
+def _gemini_analysis(prompt: str) -> dict | None:
+    result, budget_exceeded = _run_provider(
+        "gemini", prompt, GEMINI_MODELS, AI_MAX_OUTPUT_TOKENS
+    )
+    if budget_exceeded:
+        return fallback_analysis("AI_DAILY_BUDGET_EXCEEDED")
+    return result
 
 
 def _groq_analysis(prompt: str) -> dict | None:
-    client = _get_client("groq")
-    if not client:
+    result, budget_exceeded = _run_provider(
+        "groq", prompt, GROQ_MODELS, AI_MAX_OUTPUT_TOKENS
+    )
+    if budget_exceeded:
+        return fallback_analysis("AI_DAILY_BUDGET_EXCEEDED")
+    return result
+
+
+def _classify_news(title: str, summary: str = "") -> dict | None:
+    if not AI_CLASSIFIER_ENABLED:
         return None
-    for model_name in GROQ_MODELS:
-        if not _spend_budget():
-            return fallback_analysis("AI_DAILY_BUDGET_EXCEEDED")
-        try:
-            completion = retry_call(
-                lambda name=model_name: client.chat.completions.create(
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You answer strictly with one valid JSON object.",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    model=name,
-                    response_format={"type": "json_object"},
-                    max_tokens=AI_MAX_OUTPUT_TOKENS,
-                    temperature=0,
-                ),
-                retries=AI_MAX_RETRIES,
-                delay=1.0,
-            )
-            usage.add_tokens(_groq_tokens(completion))
-            result = extract_json_object(completion.choices[0].message.content)
-            if result:
-                logger.info("Analisis AI memakai Groq %s", model_name)
-                return result
-        except Exception as exc:
-            logger.warning("Groq %s error: %s", model_name, str(exc)[:200])
-    return None
+    provider = AI_CLASSIFIER_PROVIDER if AI_CLASSIFIER_PROVIDER in _PROVIDERS else "groq"
+    models = GEMINI_MODELS if provider == "gemini" else AI_CLASSIFIER_MODELS
+    raw, budget_exceeded = _run_provider(
+        provider,
+        build_classifier_prompt(title, summary),
+        models,
+        AI_CLASSIFIER_MAX_TOKENS,
+    )
+    if budget_exceeded:
+        return {"error": "AI_DAILY_BUDGET_EXCEEDED"}
+    if not isinstance(raw, dict):
+        return None
+    cleaned = validate_analysis(raw)
+    return {
+        "is_catalyst": cleaned["is_catalyst"],
+        "importance": cleaned["importance"],
+        "event_type": cleaned["event_type"],
+    }
 
 
 def analyze_news_sentiment(title: str, summary: str = "") -> dict:
     """Selalu mengembalikan dict dengan skema yang sama."""
+    classification = _classify_news(title, summary)
+    if classification and classification.get("error"):
+        return fallback_analysis(classification["error"])
+    if classification is not None and (
+        not classification["is_catalyst"]
+        or classification["importance"] < AI_MIN_IMPORTANCE
+    ):
+        return validate_analysis({
+            "sentiment": "NEUTRAL",
+            "summary_points": ["Berita dinilai kurang penting / bukan katalis."],
+            "impacted_sector": "Umum / Makro",
+            "impacted_stocks": [],
+            "impact_type": "NETRAL",
+            "importance": classification["importance"],
+            "is_catalyst": classification["is_catalyst"],
+            "event_type": classification["event_type"],
+            "event_key": "",
+        })
+
     prompt = build_prompt(title, summary)
     for provider in (_gemini_analysis, _groq_analysis):
         result = provider(prompt)
-        if result is not None:
+        if result is None:
+            continue
+        if isinstance(result, dict):
+            if classification:
+                for key in ("importance", "is_catalyst", "event_type"):
+                    if key not in result:
+                        result[key] = classification[key]
             return validate_analysis(result)
     return fallback_analysis("ALL_AI_PROVIDERS_FAILED")

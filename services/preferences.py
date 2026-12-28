@@ -3,7 +3,7 @@
 import threading
 from datetime import datetime, timezone
 
-from config.settings import DEFAULT_WATCHLIST, PREFERENCES_FILE, TELEGRAM_CHAT_IDS
+from config.settings import DEFAULT_WATCHLIST, PREFERENCES_FILE
 from services.json_store import load_json, save_json
 
 MAX_TICKERS = 20
@@ -14,8 +14,6 @@ class PreferenceStore:
         self.path = path
         self._lock = threading.RLock()
         self._data = self._load()
-        for chat_id in TELEGRAM_CHAT_IDS:
-            self.get(chat_id)
 
     def _default(self) -> dict:
         return {

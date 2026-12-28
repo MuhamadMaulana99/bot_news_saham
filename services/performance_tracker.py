@@ -103,6 +103,40 @@ class PerformanceTracker:
             "priced_count": len(priced),
         }
 
+    def ticker_stats(self) -> dict:
+        with self._lock:
+            records = list(self._records)
+        stats = {}
+        for item in records:
+            ticker = str(item.get("ticker", "")).upper()
+            if not ticker:
+                continue
+            entry = stats.setdefault(ticker, {
+                "total": 0, "feedback_total": 0, "feedback_correct": 0, "priced": [],
+            })
+            entry["total"] += 1
+            if item.get("feedback"):
+                entry["feedback_total"] += 1
+                if item["feedback"] == "BENAR":
+                    entry["feedback_correct"] += 1
+            if item.get("price_change_pct") is not None:
+                entry["priced"].append(item["price_change_pct"])
+        result = {}
+        for ticker, entry in stats.items():
+            priced = entry["priced"]
+            result[ticker] = {
+                "total": entry["total"],
+                "feedback_total": entry["feedback_total"],
+                "accuracy": (
+                    round(entry["feedback_correct"] / entry["feedback_total"] * 100, 1)
+                    if entry["feedback_total"] else None
+                ),
+                "avg_price_change_pct": (
+                    round(sum(priced) / len(priced), 2) if priced else None
+                ),
+            }
+        return result
+
     def evaluate_due(self) -> None:
         """Cek harga historis via Yahoo Finance; gagalnya ditandai null, bukan error."""
         if not ENABLE_PRICE_CHECK:

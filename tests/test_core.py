@@ -14,13 +14,20 @@ from unittest.mock import Mock, patch
 
 import bot
 import config.settings as settings
-from services import ai_service, http_client
+from database import db_handler
+from services import ai_service, daily_briefing, http_client, telegram_commands
 from services.analysis_schema import (
+    build_event_key,
     extract_json_object,
     fallback_analysis,
     validate_analysis,
 )
-from services.date_utils import format_waktu_indo, is_within_age, parse_published
+from services.date_utils import (
+    format_waktu_indo,
+    is_within_age,
+    now_jakarta,
+    parse_published,
+)
 from services.dedup import is_similar_title, title_fingerprint
 from services.filters import contains_keyword, is_important_news
 from services.json_store import load_json, save_json
@@ -158,6 +165,36 @@ class AnalysisSchemaTests(unittest.TestCase):
         text = 'penjelasan {"a": 1, "b": {"c": "}"}} teks tambahan {rusak'
         self.assertEqual(extract_json_object(text), {"a": 1, "b": {"c": "}"}})
 
+    def test_field_baru_divalidasi(self):
+        result = validate_analysis({
+            "sentiment": "BULLISH",
+            "summary_points": ["poin"],
+            "impacted_stocks": ["bbca"],
+            "impact_type": "POTENSI_NAIK",
+            "importance": 9,
+            "is_catalyst": "false",
+            "event_type": "xe rights",
+            "event_key": "bbca|dividen|2026",
+        })
+        self.assertEqual(result["importance"], 5)
+        self.assertFalse(result["is_catalyst"])
+        self.assertEqual(result["event_type"], "LAINNYA")
+        self.assertEqual(result["event_key"], "BBCA|DIVIDEN|2026")
+        self.assertEqual(build_event_key(result, "judul"), "BBCA|DIVIDEN|2026")
+
+    def test_event_key_fallback_dari_ticker_dan_tipe(self):
+        result = validate_analysis({
+            "sentiment": "BULLISH",
+            "impacted_stocks": ["BBCA", "BBRI"],
+            "event_type": "DIVIDEN",
+        })
+        self.assertEqual(build_event_key(result, "judul"), "BBCA,BBRI|DIVIDEN")
+        self.assertEqual(build_event_key({"event_type": "MAKRO"}, "judul"), "")
+        self.assertEqual(
+            build_event_key({"event_type": "LAINNYA", "impacted_stocks": ["BBCA"]}, "judul"),
+            "",
+        )
+
 
 class PreferenceTests(unittest.TestCase):
     def test_preferensi_persisten(self):
@@ -248,7 +285,7 @@ class UsageTrackerTests(unittest.TestCase):
             self.assertFalse(tracker.can_spend(10, token_limit=100))
             self.assertEqual(UsageTracker(path).tokens_today(), 120)
 
-            legacy_day = datetime.now(timezone.utc).date().isoformat()
+            legacy_day = now_jakarta().date().isoformat()
             save_json(path, {legacy_day: 2}, ensure_ascii=True)
             legacy = UsageTracker(path)
             self.assertEqual(legacy.used_today(), 2)
@@ -296,6 +333,11 @@ class SettingsTests(unittest.TestCase):
 
 
 class AIServiceTests(unittest.TestCase):
+    def setUp(self):
+        classifier = patch.object(ai_service, "_classify_news", return_value=None)
+        classifier.start()
+        self.addCleanup(classifier.stop)
+
     @staticmethod
     def _valid():
         return {
@@ -346,6 +388,35 @@ class AIServiceTests(unittest.TestCase):
         self.assertNotIn("<p>", prompt)
         self.assertIn("Ringkasan & teks", prompt)
         self.assertLess(len(prompt), 2500)
+
+    def test_classifier_menolak_berita_kurang_penting_tanpa_model_penuh(self):
+        classification = {"is_catalyst": True, "importance": 1, "event_type": "LAINNYA"}
+        with patch.object(ai_service, "_classify_news", return_value=classification), \
+                patch.object(ai_service, "_gemini_analysis") as gemini, \
+                patch.object(ai_service, "_groq_analysis") as groq:
+            result = ai_service.analyze_news_sentiment("judul", "ringkasan")
+        self.assertEqual(result["importance"], 1)
+        self.assertNotIn("error", result)
+        gemini.assert_not_called()
+        groq.assert_not_called()
+
+    def test_classifier_lolos_memanggil_model_penuh_dan_menggabungkan_field(self):
+        classification = {"is_catalyst": True, "importance": 4, "event_type": "DIVIDEN"}
+        with patch.object(ai_service, "_classify_news", return_value=classification), \
+                patch.object(ai_service, "_gemini_analysis", return_value=self._valid()), \
+                patch.object(ai_service, "_groq_analysis") as groq:
+            result = ai_service.analyze_news_sentiment("judul", "ringkasan")
+        self.assertEqual(result["importance"], 4)
+        self.assertEqual(result["event_type"], "DIVIDEN")
+        groq.assert_not_called()
+
+    def test_classifier_budget_habis_langsung_berhenti(self):
+        with patch.object(
+            ai_service, "_classify_news", return_value={"error": "AI_DAILY_BUDGET_EXCEEDED"}
+        ), patch.object(ai_service, "_gemini_analysis") as gemini:
+            result = ai_service.analyze_news_sentiment("judul", "ringkasan")
+        self.assertEqual(result["error"], "AI_DAILY_BUDGET_EXCEEDED")
+        gemini.assert_not_called()
 
 
 class BotTests(unittest.TestCase):
@@ -424,6 +495,8 @@ class BotTests(unittest.TestCase):
                 ) as save_cache, patch.object(
                     bot.db, "save_news"
                 ), patch.object(
+                    bot.db, "check_event_duplicate", return_value=False
+                ), patch.object(
                     bot, "analyze_news_sentiment"
                 ) as analyze, patch.object(
                     bot, "deliver", return_value=(1, 0, 0, 0)
@@ -437,6 +510,180 @@ class BotTests(unittest.TestCase):
                 bot.ARTICLE_DELAY_SECONDS = original_delay
 
         asyncio.run(run())
+
+
+class DatabaseFeatureTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_cwd = os.getcwd()
+        self._old_state = (
+            db_handler.DATABASE_URL,
+            db_handler._postgres_ok,
+            db_handler._warned_fallback,
+            db_handler._postgres_retry_at,
+        )
+        os.chdir(self._tmp.name)
+        db_handler.DATABASE_URL = ""
+        db_handler._postgres_ok = False
+        db_handler._warned_fallback = False
+        db_handler._postgres_retry_at = 0.0
+        db_handler.init_db()
+
+    def tearDown(self):
+        (
+            db_handler.DATABASE_URL,
+            db_handler._postgres_ok,
+            db_handler._warned_fallback,
+            db_handler._postgres_retry_at,
+        ) = self._old_state
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+    def test_antrean_persisten(self):
+        payload = {"article": {"title": "BBCA", "url": "https://x/a"}, "analysis": {"sentiment": "BULLISH"}}
+        db_handler.enqueue_delivery("42", "https://x/a", "retry", payload, attempts=1)
+        rows = db_handler.get_delivery_rows("retry")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["attempts"], 1)
+        self.assertEqual(rows[0]["payload"]["article"]["title"], "BBCA")
+        self.assertEqual(db_handler.queue_counts(), {"retry": 1})
+        db_handler.update_delivery_attempt(rows[0]["id"], 2)
+        self.assertEqual(db_handler.get_delivery_rows("retry")[0]["attempts"], 2)
+        db_handler.delete_delivery(rows[0]["id"])
+        self.assertEqual(db_handler.get_delivery_rows("retry"), [])
+
+    def test_state_dan_event_cluster(self):
+        self.assertIsNone(db_handler.get_state("kunci", None))
+        db_handler.set_state("kunci", "nilai")
+        self.assertEqual(db_handler.get_state("kunci"), "nilai")
+        self.assertFalse(db_handler.check_event_duplicate("BBCA|DIVIDEN", "https://x/a", "a", 30))
+        self.assertTrue(db_handler.check_event_duplicate("BBCA|DIVIDEN", "https://x/b", "b", 30))
+
+    def test_search_history_top_dan_recent_news(self):
+        db_handler.save_news("https://x/a", "BBCA Bagi Dividen", "CNBC", "QUEUED")
+        db_handler.save_cached_analysis(
+            "https://x/a", {"sentiment": "BULLISH", "impacted_stocks": ["BBCA"]}, False
+        )
+        db_handler.update_news_sentiment("https://x/a", "BULLISH")
+        db_handler.save_news("https://x/b", "BBRI Rights Issue", "Kontan", "BEARISH")
+        db_handler.save_cached_analysis(
+            "https://x/b", {"sentiment": "BEARISH", "impacted_stocks": ["BBRI"]}, False
+        )
+        db_handler.save_notification_log("42", "https://x/a", "OK")
+
+        self.assertEqual(db_handler.search_news("dividen")[0]["title"], "BBCA Bagi Dividen")
+        self.assertEqual(db_handler.search_news("BBRI")[0]["title"], "BBRI Rights Issue")
+        history = db_handler.get_chat_history("42")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["title"], "BBCA Bagi Dividen")
+        top = dict(db_handler.get_top_tickers(7, 5))
+        self.assertEqual(top, {"BBCA": 1, "BBRI": 1})
+        recent = db_handler.get_recent_news_since(24, 10)
+        self.assertEqual(len(recent), 2)
+
+
+class DailyBriefingTests(unittest.TestCase):
+    def test_parse_dan_jadwal(self):
+        self.assertEqual(daily_briefing.parse_briefing_time("08:15"), (8, 15))
+        self.assertEqual(daily_briefing.parse_briefing_time("invalid"), (8, 0))
+        now = now_jakarta().replace(hour=7, minute=59, second=0, microsecond=0)
+        self.assertFalse(daily_briefing.is_briefing_due(now, None, "08:00"))
+        now = now.replace(hour=8, minute=0)
+        self.assertTrue(daily_briefing.is_briefing_due(now, None, "08:00"))
+        self.assertFalse(
+            daily_briefing.is_briefing_due(now, now.date().isoformat(), "08:00")
+        )
+
+    def test_build_briefing_escape_dan_konten(self):
+        news = [{
+            "title": "<b>BBCA</b> Bagi Dividen",
+            "url": "https://x/a?x=1&y=2",
+            "sentiment": "BULLISH",
+            "source": "CNBC",
+            "created_at": "2026-12-28 01:00:00",
+        }]
+        with patch.object(daily_briefing, "_price_change", return_value=1.25), \
+                patch.object(daily_briefing.db, "get_recent_news_since", return_value=news):
+            text = daily_briefing.build_briefing("42", {"watchlist": ["BBCA"]})
+        self.assertIn("Ringkasan Pasar Pagi", text)
+        self.assertIn("IHSG", text)
+        self.assertIn("&lt;b&gt;BBCA&lt;/b&gt;", text)
+        self.assertNotIn("<b>BBCA</b>", text)
+        self.assertIn("$BBCA", text)
+
+
+class TelegramCommandTests(unittest.TestCase):
+    class _Message:
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text, parse_mode=None):
+            self.replies.append(text)
+
+    class _Chat:
+        def __init__(self, chat_id):
+            self.id = chat_id
+
+    class _Update:
+        def __init__(self, chat_id):
+            self.effective_chat = TelegramCommandTests._Chat(chat_id)
+            self.effective_message = TelegramCommandTests._Message()
+
+    class _Context:
+        def __init__(self, args=None):
+            self.args = args or []
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_unauthorized_ditolak(self):
+        update = self._Update(7)
+        with patch.object(telegram_commands, "_ALLOWED_CHAT_IDS", {"42"}):
+            self._run(telegram_commands.cmd_help(update, self._Context()))
+        self.assertIn("tidak diizinkan", update.effective_message.replies[-1])
+
+    def test_quota_command(self):
+        update = self._Update(42)
+        with patch.object(telegram_commands, "_ALLOWED_CHAT_IDS", {"42"}), \
+                patch.object(telegram_commands.usage, "used_today", return_value=2), \
+                patch.object(telegram_commands.usage, "tokens_today", return_value=1234):
+            self._run(telegram_commands.cmd_quota(update, self._Context()))
+        reply = update.effective_message.replies[-1]
+        self.assertIn("Kuota AI", reply)
+        self.assertIn("1,234", reply)
+        self.assertIn("Reset: 00:00 WIB", reply)
+
+    def test_cari_escape_html(self):
+        update = self._Update(42)
+        results = [{
+            "title": "<b>BBCA</b> dividen",
+            "url": "https://x/a?x=1&y=2",
+            "sentiment": "BULLISH",
+            "created_at": "2026-12-28 01:00:00",
+        }]
+        with patch.object(telegram_commands, "_ALLOWED_CHAT_IDS", {"42"}), \
+                patch.object(telegram_commands.db, "search_news", return_value=results):
+            self._run(telegram_commands.cmd_cari(update, self._Context(["BBCA"])))
+        reply = update.effective_message.replies[-1]
+        self.assertIn("&lt;b&gt;BBCA&lt;/b&gt;", reply)
+        self.assertIn("x=1&amp;y=2", reply)
+
+    def test_admin_denied_dan_broadcast(self):
+        update = self._Update(42)
+        with patch.object(telegram_commands, "_ADMIN_CHAT_IDS", {"99"}):
+            self._run(telegram_commands.cmd_admin(update, self._Context()))
+        self.assertIn("khusus admin", update.effective_message.replies[-1])
+
+        admin_update = self._Update(99)
+        with patch.object(telegram_commands, "_ADMIN_CHAT_IDS", {"99"}), \
+                patch.object(telegram_commands, "TELEGRAM_CHAT_IDS", ["3"]), \
+                patch.object(telegram_commands.preferences, "all", return_value={"1": {}, "2": {}}), \
+                patch.object(telegram_commands, "send_message", return_value=True) as sender:
+            self._run(telegram_commands.cmd_broadcast(admin_update, self._Context(["Halo", "<semua>"])))
+        self.assertEqual(sender.call_count, 3)
+        sent_text = sender.call_args[0][1]
+        self.assertIn("&lt;semua&gt;", sent_text)
+        self.assertIn("3 terkirim", admin_update.effective_message.replies[-1])
 
 
 if __name__ == "__main__":

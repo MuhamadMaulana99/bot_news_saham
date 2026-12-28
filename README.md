@@ -14,6 +14,10 @@ Bot monitoring berita pasar modal Indonesia yang berjalan terus-menerus: mengump
 - **Observability**: endpoint `/health` (mengecek DB) dan `/metrics`, log terstruktur, alert Telegram saat error beruntun.
 - **Personalisasi**: watchlist per chat, jeda notifikasi, mode digest, dan opsi lewati akhir pekan.
 - **Evaluasi**: feedback akurasi AI via `/feedback` dan pelacakan perubahan harga pasca-notifikasi (opsional, Yahoo Finance).
+- **Kualitas berita**: near-duplicate judul, event clustering (`EVENT_CLUSTER_WINDOW_MINUTES`), skor `importance` + `is_catalyst` dari AI, dan filter pola judul/URL non-katalis.
+- **Hemat token AI**: classifier murah sebelum analisis penuh, cache hasil analisis di DB, batas token harian (`AI_DAILY_TOKEN_BUDGET`), reset kuota 00:00 WIB.
+- **Andal**: antrean pengiriman persisten (quiet hours, digest, retry per chat), auto-recover PostgreSQL, graceful shutdown, allowlist command + HTML escape.
+- **Ringkasan pasar pagi** jam 08:00 WIB (IHSG, watchlist, katalis 24 jam terakhir).
 - **Fleksibel**: PostgreSQL (Supabase) dengan fallback SQLite lokal.
 
 ## Arsitektur
@@ -70,6 +74,13 @@ Lihat [`.env.example`](.env.example) untuk daftar lengkap. yang paling penting:
 | `QUIET_HOURS_START` / `QUIET_HOURS_END` | Jam jeda notifikasi WIB (`-1` = nonaktif) |
 | `STOCK_WATCHLIST` | Watchlist global awal, mis. `BBCA,BBRI,TLKM` |
 | `AI_DAILY_BUDGET` | Maksimal panggilan AI per hari (default 200) |
+| `AI_DAILY_TOKEN_BUDGET` | Maksimal token AI per hari, 0 = nonaktif (default 250000) |
+| `AI_CLASSIFIER_ENABLED` | Klasifikasi murah sebelum analisis penuh (default `true`) |
+| `AI_MIN_IMPORTANCE` | Ambang importance minimal untuk dikirim (1-5, default 3) |
+| `EVENT_CLUSTER_WINDOW_MINUTES` | Jendela penggabungan event sejenis (default 30) |
+| `DAILY_BRIEFING_ENABLED` / `DAILY_BRIEFING_TIME` | Ringkasan pasar pagi (default `true` / `08:00` WIB) |
+| `TELEGRAM_ADMIN_IDS` | Admin untuk `/admin` & `/broadcast` (default `TELEGRAM_CHAT_ID`) |
+| `DB_RECONNECT_INTERVAL_SECONDS` | Interval coba balik ke PostgreSQL saat fallback (default 60) |
 | `SKIP_WEEKENDS` | Lewati Sabtu/Minggu WIB (default `false`) |
 | `ENABLE_PRICE_CHECK` | Cek harga historis Yahoo Finance (default `false`) |
 | `PERFORMANCE_CHECK_HOURS` | Umur minimum rekomendasi sebelum dicek harga (default 24) |
@@ -86,7 +97,13 @@ Perubahan konfigurasi di `.env` tidak memengaruhi preferensi yang sudah tersimpa
 | `/watchlist` | Lihat watchlist, status mute/digest |
 | `/mute`, `/unmute` | Jeda/aktifkan notifikasi |
 | `/digest on\|off` | Kumpulkan berita jadi satu ringkasan |
+| `/cari BBCA [hari]` | Cari berita tersimpan (judul/ticker/analisis) |
+| `/riwayat [jumlah]` | Riwayat notifikasi terakhir chat ini |
+| `/top [hari]` | Ticker paling sering dibahas + performa |
+| `/quota` | Pemakaian panggilan & token AI hari ini (WIB) |
 | `/status` | Statistik pemrosesan & kondisi DB |
+| `/admin` | Info operasional, antrean, budget, error (khusus admin) |
+| `/broadcast teks` | Kirim pengumuman ke semua chat dikenal (khusus admin) |
 | `/feedback [TICKER] benar\|salah` | Nilai akurasi rekomendasi AI |
 | `/performance` | Ringkasan akurasi & perubahan harga |
 

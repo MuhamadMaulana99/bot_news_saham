@@ -1,9 +1,9 @@
 """Pembatas kuota harian panggilan & token AI (persisten di JSON)."""
 
 import threading
-from datetime import datetime, timezone
 
 from config.settings import USAGE_FILE
+from services.date_utils import now_jakarta
 from services.json_store import load_json, save_json
 
 
@@ -14,7 +14,8 @@ class UsageTracker:
         self._usage = self._load()
 
     def _today(self) -> str:
-        return datetime.now(timezone.utc).date().isoformat()
+        """Kuota harian mengikuti tanggal WIB (reset 00:00 WIB)."""
+        return now_jakarta().date().isoformat()
 
     def _load(self) -> dict:
         return load_json(self.path, {}, expected_type=dict)

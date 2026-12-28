@@ -5,7 +5,12 @@ import re
 
 VALID_SENTIMENTS = {"BULLISH", "BEARISH", "NEUTRAL"}
 VALID_IMPACTS = {"POTENSI_NAIK", "POTENSI_TURUN", "NETRAL"}
+VALID_EVENT_TYPES = {
+    "DIVIDEN", "RIGHTS_ISSUE", "BUYBACK", "AKUISISI_MERGER", "KINERJA",
+    "RUPS", "IPO", "SUSPENSI", "MAKRO", "LAINNYA",
+}
 _TICKER_RE = re.compile(r"^[A-Z0-9]{4,5}$")
+_EVENT_KEY_RE = re.compile(r"[^A-Z0-9|_\-]+")
 
 
 def extract_json_object(text: str) -> dict | None:
@@ -50,6 +55,10 @@ def fallback_analysis(reason: str = "AI_UNAVAILABLE") -> dict:
         "impacted_sector": "Umum / Makro",
         "impacted_stocks": [],
         "impact_type": "NETRAL",
+        "importance": 3,
+        "is_catalyst": True,
+        "event_type": "LAINNYA",
+        "event_key": "",
         "error": reason,
     }
 
@@ -87,6 +96,38 @@ def _clean_stocks(value) -> list:
     return stocks
 
 
+def _clean_bool(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "ya"}:
+            return True
+        if lowered in {"false", "0", "no", "tidak"}:
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _clean_importance(value) -> int:
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 3
+    return max(1, min(5, number))
+
+
+def _clean_event_type(value) -> str:
+    text = re.sub(r"[\s\-]+", "_", str(value or "").strip().upper())
+    return text if text in VALID_EVENT_TYPES else "LAINNYA"
+
+
+def _clean_event_key(value) -> str:
+    text = _EVENT_KEY_RE.sub("", str(value or "").strip().upper())
+    return text[:80]
+
+
 def validate_analysis(raw) -> dict:
     """Paksa hasil AI mengikuti kontrak data yang dipakai bot & Telegram."""
     if not isinstance(raw, dict):
@@ -107,11 +148,29 @@ def validate_analysis(raw) -> dict:
         "impacted_sector": sector or "Umum / Makro",
         "impacted_stocks": _clean_stocks(raw.get("impacted_stocks")),
         "impact_type": impact,
+        "importance": _clean_importance(raw.get("importance", 3)),
+        "is_catalyst": _clean_bool(raw.get("is_catalyst", True)),
+        "event_type": _clean_event_type(raw.get("event_type", "LAINNYA")),
+        "event_key": _clean_event_key(raw.get("event_key", "")),
     }
     error = raw.get("error")
     if error:
         result["error"] = str(error)
     return result
+
+
+def build_event_key(analysis: dict, title: str = "") -> str:
+    """Kunci event untuk clustering; kosong bila event tidak bisa diidentifikasi."""
+    explicit = _clean_event_key(analysis.get("event_key", ""))
+    if explicit:
+        return explicit
+    event_type = _clean_event_type(analysis.get("event_type", "LAINNYA"))
+    if event_type == "LAINNYA":
+        return ""
+    stocks = analysis.get("impacted_stocks") or []
+    if stocks:
+        return f"{','.join(sorted(stocks[:2]))}|{event_type}"
+    return ""
 
 
 def filter_stocks_by_watchlist(analysis: dict, watchlist: list) -> list:
