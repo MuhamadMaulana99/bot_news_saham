@@ -1,86 +1,116 @@
+"""Format & pengiriman pesan Telegram (HTML aman + retry)."""
+
+import html
+import logging
+
 import requests
-from datetime import datetime
-from email.utils import parsedate_to_datetime
-from config.settings import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
-HARI_INDO = {
-    "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu",
-    "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu", "Sunday": "Minggu"
-}
+from config.settings import (
+    ALERT_CHAT_ID,
+    HTTP_RETRIES,
+    HTTP_TIMEOUT_SECONDS,
+    TELEGRAM_BOT_TOKEN,
+    TELEGRAM_CHAT_IDS,
+)
+from services.analysis_schema import filter_stocks_by_watchlist
+from services.date_utils import format_waktu_indo
+from services.retry import retry_call
 
-BULAN_INDO = {
-    "January": "Januari", "February": "Februari", "March": "Maret",
-    "April": "April", "May": "Mei", "June": "Juni",
-    "July": "Juli", "August": "Agustus", "September": "September",
-    "October": "Oktober", "November": "November", "December": "Desember"
-}
-
-def format_waktu_indo(raw_date_str: str) -> str:
-    if not raw_date_str:
-        dt = datetime.now()
-    else:
-        try:
-            dt = parsedate_to_datetime(raw_date_str)
-        except Exception:
-            dt = datetime.now()
-
-    hari_en = dt.strftime("%A")
-    bulan_en = dt.strftime("%B")
-    
-    hari = HARI_INDO.get(hari_en, hari_en)
-    bulan = BULAN_INDO.get(bulan_en, bulan_en)
-    
-    return f"{hari}, {dt.day} {bulan} {dt.year} | {dt.strftime('%H:%M')} WIB"
+logger = logging.getLogger("bot.telegram")
 
 
-async def send_news_notification(article: dict, ai_analysis: dict):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[WARNING] Telegram Credential belum disetting.")
-        return
+def escape(value) -> str:
+    """Wajib sebelum menyisipkan data berita/AI ke parse_mode HTML."""
+    return html.escape(str(value if value is not None else ""), quote=True)
 
-    sentiment = ai_analysis.get("sentiment", "NEUTRAL")
-    sentiment_icon = "🟢" if sentiment == "BULLISH" else "🔴" if sentiment == "BEARISH" else "⚪"
-    
-    # Format poin ringkasan
-    summary_points = ai_analysis.get("summary_points", [])
-    formatted_summary = "\n".join([f"• {point}" for point in summary_points])
-    
-    # Data Sektor & Saham Terdampak
-    sector = ai_analysis.get("impacted_sector", "Umum / Makro")
-    stocks = ai_analysis.get("impacted_stocks", [])
-    impact_type = ai_analysis.get("impact_type", "NETRAL")
-    
-    # Format Tampilan Saham Terdampak
-    if stocks:
-        stock_list_str = ", ".join([f"<b>${s}</b>" for s in stocks])
-        impact_icon = "📈" if impact_type == "POTENSI_NAIK" else "📉" if impact_type == "POTENSI_TURUN" else "➖"
-        stocks_info = f"🎯 <b>Sektor:</b> {sector}\n{impact_icon} <b>Emiten Terdampak ({impact_type.replace('_', ' ')}):</b> {stock_list_str}"
-    else:
-        stocks_info = f"🎯 <b>Sektor:</b> {sector}\n🌐 <b>Dampak:</b> Terasa ke Sentimen Indeks (IHSG)"
 
-    waktu_formatted = format_waktu_indo(article.get("published", ""))
+def _icon(sentiment: str) -> str:
+    return {"BULLISH": "🟢", "BEARISH": "🔴"}.get(sentiment, "⚪")
 
-    # Template Pesan Telegram Baru
-    caption = (
-        f"📰 <b>[{sentiment} {sentiment_icon}]</b> <a href='{article['url']}'>{article['title']}</a>\n\n"
-        f"📌 <b>Sumber:</b> {article['source']}\n"
-        f"🕒 <b>Waktu:</b> {waktu_formatted}\n\n"
-        f"{stocks_info}\n\n"
-        f"💡 <b>Ringkasan AI:</b>\n"
-        f"{formatted_summary}"
-    )
 
+def send_message(chat_id, text: str, *, disable_preview: bool = True) -> bool:
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
+        logger.warning("Telegram credential belum disetting")
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": caption,
+        "chat_id": str(chat_id),
+        "text": text,
         "parse_mode": "HTML",
-        "disable_web_page_preview": False
+        "disable_web_page_preview": disable_preview,
     }
 
-    try:
-        response = requests.post(url, json=payload, timeout=10)
+    def _post() -> bool:
+        response = requests.post(url, json=payload, timeout=HTTP_TIMEOUT_SECONDS)
         if response.status_code != 200:
-            print(f"[ERROR] Gagal kirim ke Telegram: {response.text}")
-    except Exception as e:
-        print(f"[ERROR] Exception saat kirim Telegram: {e}")
+            raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+        return True
+
+    try:
+        return retry_call(_post, retries=HTTP_RETRIES, delay=1.0)
+    except Exception as exc:
+        logger.error("Gagal kirim ke Telegram (chat %s): %s", chat_id, exc)
+        return False
+
+
+def build_caption(article: dict, analysis: dict, prefs: dict | None = None) -> str:
+    sentiment = analysis.get("sentiment", "NEUTRAL")
+    stocks = filter_stocks_by_watchlist(
+        analysis, (prefs or {}).get("watchlist", [])
+    )
+    impact = str(analysis.get("impact_type", "NETRAL")).replace("_", " ")
+    sector = analysis.get("impacted_sector") or "Umum / Makro"
+
+    if stocks:
+        impact_icon = {
+            "POTENSI_NAIK": "📈", "POTENSI_TURUN": "📉"
+        }.get(analysis.get("impact_type"), "➖")
+        stock_list = ", ".join(f"<b>${escape(s)}</b>" for s in stocks)
+        stocks_info = (
+            f"🎯 <b>Sektor:</b> {escape(sector)}\n"
+            f"{impact_icon} <b>Emiten ({escape(impact)}):</b> {stock_list}"
+        )
+    else:
+        stocks_info = (
+            f"🎯 <b>Sektor:</b> {escape(sector)}\n"
+            "🌐 <b>Dampak:</b> Terasa ke sentimen indeks (IHSG)"
+        )
+
+    points = "\n".join(f"• {escape(p)}" for p in analysis.get("summary_points", []))
+    return (
+        f"📰 <b>[{escape(sentiment)} {_icon(sentiment)}]</b> "
+        f"<a href='{escape(article.get('url', ''))}'>{escape(article.get('title', ''))}</a>\n\n"
+        f"📌 <b>Sumber:</b> {escape(article.get('source', ''))}\n"
+        f"🕒 <b>Waktu:</b> {escape(format_waktu_indo(article.get('published', '')))}\n\n"
+        f"{stocks_info}\n\n"
+        f"💡 <b>Ringkasan AI:</b>\n{points}"
+    )
+
+
+def send_news_notification(article: dict, analysis: dict, chat_id=None, prefs=None) -> bool:
+    target = chat_id or (TELEGRAM_CHAT_IDS[0] if TELEGRAM_CHAT_IDS else None)
+    caption = build_caption(article, analysis, prefs)
+    return send_message(target, caption, disable_preview=False)
+
+
+def build_digest_caption(items: list) -> str:
+    """Ringkasan beberapa berita untuk mode digest."""
+    lines = ["📊 <b>Ringkasan Berita Terkumpul</b>\n"]
+    for article, analysis, _prefs in items[:10]:
+        lines.append(
+            f"{_icon(analysis.get('sentiment', 'NEUTRAL'))} "
+            f"<a href='{escape(article.get('url', ''))}'>{escape(article.get('title', ''))}</a>"
+        )
+        points = analysis.get("summary_points") or []
+        if points:
+            lines.append(f"  • {escape(points[0])}")
+    text = "\n".join(lines)
+    return text[:4000]
+
+
+def send_alert(text: str) -> bool:
+    targets = [ALERT_CHAT_ID] if ALERT_CHAT_ID else TELEGRAM_CHAT_IDS[:1]
+    for target in targets:
+        if target and send_message(target, f"⚠️ <b>Bot News Alert</b>\n{escape(text)}"):
+            return True
+    return False
