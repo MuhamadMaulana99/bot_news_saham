@@ -117,6 +117,26 @@ Watchlist kosong berarti semua berita katalis dikirim. Perintah aktif jika `pyth
 | `/health` | JSON status DB/Telegram; `503` jika DB bermasalah |
 | `/metrics` | JSON counter pemrosesan, error terakhir, dll. |
 
+## Deploy dengan Docker (VM/VPS)
+
+File yang disediakan: `Dockerfile`, `.dockerignore`, `docker-compose.yml`, dan `deploy.sh`.
+
+```bash
+# di VM Linux, dari root project (berisi .env)
+bash deploy.sh
+# atau manual:
+docker compose up -d --build
+docker compose logs -f
+curl http://127.0.0.1:10000/health
+```
+
+- `.env` tidak dimasukkan ke image; nilainya disuntikkan via `env_file` di `docker-compose.yml`.
+- Folder `data/` di-mount ke container agar preferensi, metrics, usage, performance, dan SQLite fallback persisten.
+- Health check hanya di-bind ke `127.0.0.1:10000`. Ubah mapping port di `docker-compose.yml` jika perlu diakses dari luar.
+- Hentikan bot di tempat lain sebelum menjalankan container agar tidak terjadi konflik polling Telegram.
+- Update kode: `docker compose up -d --build`.
+- `deploy.sh` menginstall Docker jika belum ada, menyiapkan permission `data/`, build, jalan, lalu menunggu `/health`.
+
 ## Deploy ke Render
 
 `render.yaml` sudah berisi blueprint **web service** dengan `healthCheckPath: /health`. Isi semua `envVars` bertanda `sync: false` di dashboard Render. `Procfile` (`worker: python bot.py`) tetap disediakan jika ingin deploy sebagai worker tanpa health check publik.
